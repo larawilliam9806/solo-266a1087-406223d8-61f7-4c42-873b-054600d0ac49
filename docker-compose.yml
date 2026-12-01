@@ -1,0 +1,21 @@
+services:
+  device-api:
+    build: .
+    image: device-heartbeat-migration:latest
+    container_name: device-heartbeat-migration
+    ports:
+      - "8000:8000"
+    environment:
+      DB_PATH: /data/devices.db
+      DEFAULT_BATCH_LIMIT: "3"
+      MAX_BATCH_LIMIT: "10000"
+    volumes:
+      - device_data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  device_data:
