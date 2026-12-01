@@ -2,6 +2,11 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
+
+import pytest
+
+from app import database as db
 
 
 def test_startup_adds_ms_column_and_state_table(raw_conn: sqlite3.Connection, client):
@@ -127,3 +132,178 @@ def test_fresh_database_boots_empty(fresh_client):
     assert body["done"] is True
     assert fresh_client.get("/api/v1/devices").json() == []
     assert fresh_client.get("/api/v2/devices").json() == []
+
+
+class _InterleaveConnection(sqlite3.Connection):
+    """Connection that pauses the backfill after its batch SELECT.
+
+    The pause keeps the backfill transaction open while another connection
+    performs a configurator save.  With a deferred write transaction this
+    raises SQLITE_BUSY_SNAPSHOT on the first UPDATE (HTTP 500); acquiring the
+    write lock up front (BEGIN IMMEDIATE) makes the interleave safe.
+    """
+
+    def __init__(self, *args, gate: "object", **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._gate = gate
+
+    def execute(self, sql, parameters=()):  # type: ignore[override]
+        result = super().execute(sql, parameters)
+        if "heartbeat_period_ms IS NULL ORDER BY id LIMIT" in sql:
+            self._gate.set()
+            threading.Event().wait(0.5)
+        return result
+
+
+def test_save_during_open_backfill_transaction_does_not_500(
+    client, monkeypatch, settings
+):
+    gate = threading.Event()
+    real_connect = db._connect
+
+    def spy_connect(path):
+        # Open a real production-shaped connection first so WAL/PRAGMAs exist,
+        # then serve the spy connection with the same configuration.
+        real_connect(path).close()
+        conn = _InterleaveConnection(path, timeout=10.0, gate=gate)
+        conn.row_factory = sqlite3.Row
+        conn.isolation_level = None
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    monkeypatch.setattr(db, "_connect", spy_connect)
+
+    backfill_response = {}
+
+    def backfill_call():
+        backfill_response["r"] = client.post(
+            "/admin/migration/run", json={"batch_limit": 3}
+        )
+
+    worker = threading.Thread(target=backfill_call)
+    worker.start()
+    try:
+        # Wait until the backfill is inside its open transaction, then make a
+        # perfectly normal configurator save on a separate connection.
+        assert gate.wait(5)
+        save = client.put(
+            "/api/v2/devices/9",
+            json={"revision": 1, "heartbeat_period_ms": 99_000, "enabled": True},
+        )
+        assert save.status_code == 200, save.text
+        assert save.json()["heartbeat_period_ms"] == 99_000
+    finally:
+        worker.join(timeout=10)
+
+    assert backfill_response["r"].status_code == 200, backfill_response["r"].text
+    body = backfill_response["r"].json()
+    assert body["batch_converted"] == 3
+    assert [c["id"] for c in body["converted"]] == [1, 2, 3]
+    assert body["last_migrated_id"] == 3
+
+    # The save and the conversions are both durably visible afterwards.
+    with db.get_conn(settings) as conn:
+        row = conn.execute(
+            "SELECT heartbeat_period_ms, revision FROM devices WHERE id = 9"
+        ).fetchone()
+        assert tuple(row) == (99_000, 2)
+        remaining = [
+            r["id"]
+            for r in conn.execute(
+                "SELECT id FROM devices WHERE heartbeat_period_ms IS NULL ORDER BY id"
+            )
+        ]
+        assert remaining == [4, 5, 6, 7, 8, 10]
+        checkpoint = conn.execute(
+            "SELECT last_migrated_id FROM migration_state WHERE id = 1"
+        ).fetchone()[0]
+        assert checkpoint == 3
+
+
+def test_batch_failure_rolls_back_conversions_and_checkpoint(
+    settings, monkeypatch
+):
+    # The app must have performed the additive upgrade on this file first.
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    with TestClient(create_app(settings)):
+        pass
+
+    real_convert = db.seconds_to_ms
+    calls = {"n": 0}
+
+    def flaky_convert(seconds):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("simulated mid-batch failure")
+        return real_convert(seconds)
+
+    monkeypatch.setattr(db, "seconds_to_ms", flaky_convert)
+
+    with db.get_conn(settings) as conn:
+        with pytest.raises(RuntimeError):
+            db.run_backfill_batch(conn, batch_limit=3)
+
+    with db.get_conn(settings) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) AS c FROM devices "
+            "WHERE heartbeat_period_ms IS NULL"
+        ).fetchone()["c"] == 10
+        assert conn.execute(
+            "SELECT last_migrated_id FROM migration_state WHERE id = 1"
+        ).fetchone()[0] == 0
+        # The failed transaction left no lock behind.
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("ROLLBACK")
+
+    # Restart over the same file: resume from the last committed checkpoint.
+    with TestClient(create_app(settings)) as restarted:
+        body = restarted.post(
+            "/admin/migration/run", json={"batch_limit": 3}
+        ).json()
+        assert body["batch_converted"] == 3
+        assert body["last_migrated_id"] == 3
+
+
+def test_converted_lists_only_rows_actually_converted(client, raw_conn):
+    # Device 1 already carries a millisecond value: the batch must skip it,
+    # preserve its configuration and revision, and omit it from the result.
+    saved = client.put(
+        "/api/v2/devices/1",
+        json={"revision": 1, "heartbeat_period_ms": 33_333, "enabled": True},
+    ).json()
+    assert saved["revision"] == 2
+
+    body = client.post(
+        "/admin/migration/run", json={"batch_limit": 3}
+    ).json()
+    assert [c["id"] for c in body["converted"]] == [2, 3, 4]
+    assert body["batch_converted"] == 3
+    row = raw_conn.execute(
+        "SELECT heartbeat_period_ms, heartbeat_period, revision "
+        "FROM devices WHERE id = 1"
+    ).fetchone()
+    assert tuple(row) == (33_333, 34, 2)
+
+
+def test_status_counts_come_from_one_committed_state(client):
+    # Every reading must be internally consistent: the two populations always
+    # partition the whole table, regardless of interleaved commits.
+    for _ in range(25):
+        status = client.get("/admin/migration/status").json()
+        assert (
+            status["migrated_rows"] + status["remaining_rows"]
+            == status["total_rows"]
+        )
+    client.post("/admin/migration/run", json={"batch_limit": 4})
+    for _ in range(25):
+        status = client.get("/admin/migration/status").json()
+        assert (
+            status["migrated_rows"] + status["remaining_rows"]
+            == status["total_rows"]
+        )
+        assert status["migrated_rows"] == 4

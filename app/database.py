@@ -238,21 +238,40 @@ def update_v2(
 # --- migration backfill --------------------------------------------------
 
 def migration_progress(conn: sqlite3.Connection) -> dict[str, Any]:
-    state = conn.execute(
-        "SELECT last_migrated_id FROM migration_state WHERE id = 1"
-    ).fetchone()
-    last_id = int(state["last_migrated_id"]) if state else 0
-    total = int(conn.execute("SELECT COUNT(*) AS c FROM devices").fetchone()["c"])
-    remaining = int(
-        conn.execute(
-            "SELECT COUNT(*) AS c FROM devices WHERE heartbeat_period_ms IS NULL"
-        ).fetchone()["c"]
-    )
-    migrated = int(
-        conn.execute(
-            "SELECT COUNT(*) AS c FROM devices WHERE heartbeat_period_ms IS NOT NULL"
-        ).fetchone()["c"]
-    )
+    """Return migration counts from one committed snapshot.
+
+    All reads run inside a single read transaction, so ``total_rows``,
+    ``migrated_rows`` and ``remaining_rows`` always describe the same
+    committed state even while a configurator save commits in the middle of
+    the query.  WAL readers never block writers, so the status endpoint does
+    not interfere with ongoing saves.
+    """
+    conn.execute("BEGIN")
+    try:
+        state = conn.execute(
+            "SELECT last_migrated_id FROM migration_state WHERE id = 1"
+        ).fetchone()
+        last_id = int(state["last_migrated_id"]) if state else 0
+        total = int(
+            conn.execute("SELECT COUNT(*) AS c FROM devices").fetchone()["c"]
+        )
+        remaining = int(
+            conn.execute(
+                "SELECT COUNT(*) AS c FROM devices "
+                "WHERE heartbeat_period_ms IS NULL"
+            ).fetchone()["c"]
+        )
+        migrated = int(
+            conn.execute(
+                "SELECT COUNT(*) AS c FROM devices "
+                "WHERE heartbeat_period_ms IS NOT NULL"
+            ).fetchone()["c"]
+        )
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")
     return {
         "last_migrated_id": last_id,
         "total_rows": total,
@@ -271,8 +290,22 @@ def run_backfill_batch(
     already saved by either configurator is never overwritten.  The revision
     column is deliberately excluded from the UPDATE: pure unit conversion
     must not look like a configuration edit.
+
+    The transaction starts with ``BEGIN IMMEDIATE``, which takes the WAL write
+    lock before any read.  A deferred transaction would hold a read snapshot
+    during the SELECT and then fail with ``SQLITE_BUSY_SNAPSHOT`` (a plain
+    save by either configurator commits in between, and the busy handler does
+    not retry that error), surfacing as an HTTP 500.  With the write lock
+    acquired up front, concurrent saves simply wait on ``busy_timeout`` and
+    then proceed.
+
+    On any failure the whole transaction is rolled back: neither the
+    conversions nor the high-water mark take effect, and a restart resumes
+    from the previously committed checkpoint.
     """
-    conn.execute("BEGIN")
+    # Acquire the write lock before entering the try block: if this itself
+    # times out there is no transaction to roll back, so let it propagate.
+    conn.execute("BEGIN IMMEDIATE")
     try:
         rows = conn.execute(
             "SELECT id, heartbeat_period FROM devices "
@@ -284,15 +317,19 @@ def run_backfill_batch(
         max_id: int | None = None
         for row in rows:
             ms = seconds_to_ms(row["heartbeat_period"])
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE devices SET heartbeat_period_ms = ? "
                 "WHERE id = ? AND heartbeat_period_ms IS NULL",
                 (ms, row["id"]),
             )
-            converted.append(
-                {"id": row["id"], "heartbeat_period_ms": ms}
-            )
-            max_id = row["id"]
+            # Only report rows this batch actually converted.  The write lock
+            # makes the re-check redundant in practice, but rowcount keeps the
+            # result honest if the condition ever stops matching.
+            if cur.rowcount == 1:
+                converted.append(
+                    {"id": row["id"], "heartbeat_period_ms": ms}
+                )
+                max_id = row["id"]
 
         if max_id is not None:
             conn.execute(
